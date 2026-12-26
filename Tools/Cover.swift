@@ -32,14 +32,14 @@ private struct Cover: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     Capsule().fill(Color(red: 0.04, green: 0.53, blue: 0.52)).frame(width: 22, height: 3)
-                    Text("TRANSLATION   /   macOS").tracking(1.7)
+                    Text("OPEN SOURCE   /   macOS").tracking(1.7)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(
                             ink.opacity(0.63))
                 }.padding(.bottom, 13)
                 Text("GlideLingo").tracking(-2.8)
                     .font(.system(size: 72, weight: .bold, design: .rounded))
                     .foregroundStyle(ink).padding(.bottom, 7)
-                Text("Translate right where you read.")
+                Text("Screenshot and text translation")
                     .font(.system(size: 23, weight: .medium, design: .rounded))
                     .foregroundStyle(ink.opacity(0.70))
             }.offset(x: 61, y: -4)

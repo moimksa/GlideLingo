@@ -8,12 +8,15 @@ final class TransportFixture: URLProtocol {
         c.protocolClasses = [TransportFixture.self]
         return URLSession(configuration: c)
     }()
-    static var received = 0
+    private static let lock = NSLock()
+    private static var total = 0
+    static var received: Int { lock.withLock { total } }
+    var completion: DispatchWorkItem?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() { completion?.cancel() }
     override func startLoading() {
-        Self.received += 1
+        Self.lock.withLock { Self.total += 1 }
         let response: Any
         let mode = request.value(forHTTPHeaderField: "Authorization")
         let status = mode == "Bearer deny" ? 401 : 200
@@ -61,6 +64,12 @@ final class TransportFixture: URLProtocol {
                 }
             }
             let user = (payload["messages"] as! [[String: String]])[1]["content"]!
+            if payload["stream"] as? Bool == true {
+                precondition(host == "api.deepseek.com" && user.hasPrefix("{"))
+                precondition((payload["response_format"] as? [String: String])?["type"] == "json_object")
+                streamFixture(user, mode: mode, status: status)
+                return
+            }
             let reply =
                 !user.hasPrefix("{") ? "你好" : (mode == "Bearer malformed" ? "{}" : #"{"1":"光","0":"太阳"}"#)
             response = ["choices": [["message": ["content": reply], "finish_reason": "stop"]]]
@@ -134,7 +143,7 @@ private final class Wallpaper: NSView {
         try img.png!.write(to: URL(fileURLWithPath: name + ".png"))
         if [
             "answer", "answer-dark", "selection", "overlay", "original", "extract-selection", "black",
-            "white-frame",
+            "white-frame", "keys",
         ].contains(name),
             let data = NSBitmapImageRep(cgImage: img).representation(
                 using: .jpeg, properties: [.compressionFactor: 0.92])
@@ -198,6 +207,7 @@ private final class Wallpaper: NSView {
             } catch {}
             print("PASS text, OCR, coordinate scaling, shuffled keys, missing keys and 401")
             fflush(stdout)
+            try await checkScreenshotStream(d, blocks: blocks)
             let w = d.main!
             try await checkDraftAndShortcuts(d)
             checkAppearance(d)

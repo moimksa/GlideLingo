@@ -1,17 +1,27 @@
-<img src="docs/images/cover.png" width="100%" alt="GlideLingo · Translate right where you read.">
+<img src="docs/images/cover.png" width="100%" alt="GlideLingo, an open-source macOS app for screenshot and text translation">
+
+**GlideLingo is an open-source macOS app that translates text in screenshots or in a separate text window.** It can read text you can’t select, including passages in scanned documents.
+
+When you’re reading an illustrated article, it helps to see each caption next to the figure it describes. GlideLingo places each translation over the corresponding part of the screenshot. In the example below, the title and paragraphs appear in Chinese, and the illustration stays in place.
+
+![A translated article about the Moon with the original illustration on the left](docs/images/overlay.jpg)
+
+<details>
+<summary>Compare the English original</summary>
+
+![The same article in English](docs/images/original.jpg)
+
+The project draws this sample page and uses a fixed translation to demonstrate the layout.
+
+</details>
 
 <p align="center">
-  <strong>Read a translation in place, then hold Space to check the original.</strong><br>
-  <a href="README.md">简体中文</a> · <a href="#build">Build</a> · <a href="docs/providers.md">Providers</a> · <a href="SECURITY.md">Privacy</a> · <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="README.md">简体中文</a> · <a href="#build">Build</a> · <a href="#custom-shortcuts">Custom shortcuts</a> · <a href="docs/providers.md">Providers</a> · <a href="SECURITY.md">Privacy</a> · <a href="CONTRIBUTING.md">Contribute</a>
 </p>
-
-![A translated lunar field note with its layout intact](docs/images/overlay.jpg)
-
-GlideLingo is a native macOS menu bar app for translating text, images and screen regions. The interface is currently in Simplified Chinese. The open-source build starts with Apple Translation. No account or API key is required for that mode.
 
 ## Build
 
-Use an Apple silicon Mac running macOS 15.2 or later and an Apple toolchain with the macOS 26 SDK or newer. No third-party packages are needed.
+GlideLingo is available as source code. You’ll need an Apple silicon Mac running macOS 15.2 or later and an Xcode toolchain that includes the macOS 26 SDK or newer. The app uses Apple frameworks and has no third-party dependencies.
 
 ```sh
 git clone https://github.com/moimksa/GlideLingo.git
@@ -20,35 +30,53 @@ cd GlideLingo
 open .build/GlideLingo.app
 ```
 
-The build script uses ad hoc signing by default. After a rebuild macOS may ask for screen recording permission again. See [signing and tests](CONTRIBUTING.md). No prebuilt notarized application is included.
+The interface is in Simplified Chinese. A fresh installation uses Apple Translation. It needs no account or API key, though macOS may prompt you to download a language pair. Closing the window leaves the app running in the menu bar.
 
-## Read, compare, copy
+To translate a region of your screen, allow GlideLingo under **System Settings → Privacy & Security → Screen & System Audio Recording**. Restart the app if prompted. Typing text, pasting a screenshot or dropping an image into the editor requires no screen recording permission.
 
-| Shortcut | What happens |
-| --- | --- |
-| Control + Shift + S | Draw a rectangle. The translation appears over the original paragraphs. |
-| Hold Option when releasing the mouse | Extract text with Vision. Translation waits until you click 翻译. |
-| Space / Esc | Hold to see the source image. Press Esc to dismiss. |
-| Command + C / Shift + Command + C | Copy the visible text or both languages in paragraph order from the overlay. |
-| Control + Shift + A | Open the text window. Return translates and Shift + Return adds a line. |
-| Shift + Command + P | Pin the text window across Spaces. |
-| Command + N / Command + , | Clear the latest draft or open Settings. |
+The build script signs the app locally with an ad hoc signature. If macOS asks for permission again after you rebuild, see the [signing instructions](CONTRIBUTING.md#签名与权限). The repository does not include a notarized app.
+
+## Screenshot translation
+
+Press **Control + Shift + S** and drag over the passage. Release the mouse to translate. Hold Space to see the original and release it to return to the translation. Click a paragraph to read both versions or copy either one.
+
+With DeepSeek, the overlay previews the translation as it arrives. You can copy or export the result once GlideLingo has checked that each paragraph has a match. Open **⋯ → 本次耗时** to see how much time each step took. The wait for the first response is part of the translation time.
+
+To copy text from an image without translating it, hold **Option** as you release the mouse. Apple Vision reads the text on your Mac. The app only requests a translation if you click **翻译**.
+
+In the overlay, press Command + C to copy the visible text or Shift + Command + C to copy both languages in paragraph order. Press Esc or click outside to dismiss the overlay.
+
+Tables, vertical text and textured backgrounds can be difficult to reproduce. If a long translation appears too small, click the paragraph to read it in full.
+
+## Text translation
+
+Press **Control + Shift + A** to open the editor. Type or paste up to 8,000 characters and press Return. The translation appears below the original. Shift + Return inserts a line break.
 
 <p align="center">
-  <img src="docs/images/answer.jpg" width="49%" alt="Light text window">
-  <img src="docs/images/answer-dark.jpg" width="49%" alt="Dark text window">
+  <img src="docs/images/answer.jpg" width="49%" alt="Original text above its translation in light mode">
+  <img src="docs/images/answer-dark.jpg" width="49%" alt="The same text in dark mode">
 </p>
 
-To capture screen regions, allow GlideLingo in **System Settings → Privacy & Security → Screen & System Audio Recording**. The app captures one image and does not record audio. You can also drop a file onto the editor or paste a screenshot without granting screen access.
+Shift + Command + P pins the window across Spaces. By default, GlideLingo remembers your last draft and translation. Command + N clears them and starts a new translation.
+
+## Custom shortcuts
+
+Open Settings with **Command + ,** and select **快捷键**. Click the key combination next to an action, press the new keys and click **保存** to save.
+
+| Action | Label in Settings | Default |
+| --- | --- | --- |
+| Open the text window | 输入翻译 | Control + Shift + A |
+| Translate a screen region | 截图翻译 | Control + Shift + S |
+| Extract text only | 截图取字 | Unassigned |
+
+Press Esc to cancel recording. Click × to remove a shortcut or **恢复默认** to restore the defaults, then save. If the new keys are unavailable, the previous bindings remain in effect. All three actions are also available from the menu bar.
 
 ## Providers and privacy
 
-Use the menu beside **+** for Apple Translation, DeepSeek, OpenAI, Gemini, Qwen, local Ollama or a custom OpenAI-compatible Chat Completions endpoint. For Apple Translation, macOS may ask you to download a language pair. The app does not switch to another provider on failure.
+Use the menu beside **+** to switch providers. For on-device translation, choose Apple Translation or an installed local model in Ollama. An Ollama server can also route requests to the cloud. Other options include DeepSeek, OpenAI, Gemini, Qwen and custom services that support OpenAI’s Chat Completions format. If a request fails, GlideLingo leaves the selected provider unchanged.
 
-Vision reads screenshots on your Mac. For remote translation the selected provider receives the text and matching glossary entries. The optional DeepSeek OCR action asks before uploading an image. A local Ollama endpoint can itself route requests to the cloud, so select an installed model for local inference.
+Vision recognizes screenshots locally. A remote translation service receives the text and matching glossary entries. Only the optional DeepSeek OCR command uploads an image, and it asks for confirmation each time. GlideLingo records no audio.
 
-Keys, preferences and the last draft are stored in plaintext under `~/Library/Application Support/GlideLingo/`. Disable key and draft persistence separately under **偏好与术语**. See the [privacy notes](SECURITY.md) before submitting issues.
-
-The lunar page and translations shown here are fixtures created for the project. Complex layouts and textured backgrounds may produce imperfect overlays. Click a paragraph to read the full text.
+The source build stores settings, API keys and the latest draft in plaintext under `~/Library/Application Support/GlideLingo/`. You can disable key storage and draft history separately under **偏好与术语**. Read the [privacy notes](SECURITY.md#english) before submitting an issue.
 
 [MIT License](LICENSE) · [Issues](https://github.com/moimksa/GlideLingo/issues)

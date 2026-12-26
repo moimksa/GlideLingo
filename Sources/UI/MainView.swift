@@ -193,13 +193,13 @@ struct MainView: View {
                 d.capture()
             } label: {
                 Label(
-                    TranslationShortcut.capture.title + "    " + TranslationShortcut.capture.keys,
+                    d.menuLabel(.capture),
                     systemImage: "viewfinder")
             }
             Button {
                 d.extractText()
             } label: {
-                Label("截图取字", systemImage: "text.viewfinder")
+                Label(d.menuLabel(.extract), systemImage: "text.viewfinder")
             }
             Button {
                 d.importPhoto()

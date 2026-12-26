@@ -8,7 +8,7 @@ body:
     id: version
     attributes:
       label: GlideLingo & macOS version / 版本
-      placeholder: "0.6.0 · macOS 26"
+      placeholder: "0.7.0 · macOS 26"
     validations:
       required: true
   - type: textarea

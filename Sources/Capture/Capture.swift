@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import ScreenCaptureKit
 
 final class FloatingPanel: NSPanel {
@@ -246,11 +247,20 @@ final class SelectionView: NSView {
 }
 
 enum Capture {
+    // Let the window server remove the selection mask before reading the region.
+    static func settleNanoseconds(refreshRate: Int) -> UInt64 {
+        let fps = min(60, max(24, refreshRate > 0 ? refreshRate : 60))
+        return 2_000_000_000 / UInt64(fps)
+    }
+
     @MainActor static func image(rect: CGRect) async throws -> CGImage {
         guard let primary = NSScreen.screens.first else { throw Issue("没找到显示器。") }
         let cgRect = CGRect(
             x: rect.minX, y: primary.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
-        try await Task.sleep(nanoseconds: 130_000_000)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let rate = NSScreen.screens.first { $0.frame.contains(center) }?.maximumFramesPerSecond ?? 60
+        CATransaction.flush()
+        try await Task.sleep(nanoseconds: settleNanoseconds(refreshRate: rate))
         return try await SCScreenshotManager.captureImage(in: cgRect)
     }
 }

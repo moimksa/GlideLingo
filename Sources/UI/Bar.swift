@@ -119,6 +119,11 @@ struct Bar: View {
                 shot.close()
                 Desk.shared.beginCapture(ocrOnly: shot.textOnly)
             }
+            if !shot.active, !shot.timings.rows.isEmpty {
+                Menu("本次耗时") {
+                    ForEach(shot.timings.rows, id: \.self) { row in Text(row) }
+                }
+            }
             Button("设置…") { shot.configure() }.disabled(shot.active)
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).frame(

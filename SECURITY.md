@@ -1,31 +1,50 @@
 # 数据与安全 · Privacy
 
+GlideLingo 默认在 Mac 上识别截图中的文字。识别完成后，原文是否离开设备取决于所选的翻译服务。使用云端模型处理未公开的材料前，请确认材料允许外发，并查阅服务商的数据保留政策。
+
 [中文首页](README.md) · [English overview](README.en.md)
 
 ## 哪些数据会离开设备
 
-| 操作 | 发送的内容 |
+| 操作 | 数据处理方式 |
 | --- | --- |
-| 框选只取字 | 仅运行 Apple Vision。点击「翻译」前不会发送翻译请求。 |
-| Apple 翻译 | 由系统在本机处理文字，语言包由系统管理。 |
-| 其他翻译服务 | 向你选择的接口发送翻译指令、输入文字或识别文字、匹配的术语。配置了密钥时通过请求头鉴权。 |
-| DeepSeek 云端重识别 | 单次确认后发送当前选区图片或整张导入图片，再发送识别出的文字翻译。 |
-| 测试连接 | 向所选模型发送 Hello，不附带术语或草稿。 |
+| 截图取字 | Apple Vision 在本机识别文字。点击「翻译」前，应用不会发起翻译请求。 |
+| Apple 翻译 | macOS 在本机翻译文字，所需的语言包由系统管理。 |
+| 其他翻译服务 | 应用将翻译指令、原文和匹配的术语发给所选服务。原文可能来自输入框，也可能来自图片。需要密钥时，应用通过请求头进行身份验证。 |
+| DeepSeek 云端重识别 | 每次确认后才会上传图片。截图只上传选区，导入的图片则整张上传。识别完成后，应用再将识别出的文字提交给 DeepSeek 翻译。 |
+| 测试连接 | 发送示例单词 `Hello`，不附带草稿或术语表。 |
 
-应用没有自建中转服务、统计 SDK 或后台剪贴板轮询。使用外部服务前，请确认自己有权处理材料并了解服务商的数据保留政策。模型运行在本机与否取决于所选服务。应用不会在服务失败时自动换到另一个服务。
+GlideLingo 直接连接所选服务，没有自建中转服务器。请求失败时，应用不会改用其他服务。即使接口地址指向本机，也需要确认服务本身是否会将请求转发到云端。
 
-窗口显示时会在需要时监听外部鼠标点击，以便收起浮窗。截图使用 ScreenCaptureKit 截取单个矩形，应用没有音频采集逻辑。关闭截图后不会保存截图历史。主动复制、导出、系统剪贴板同步和用户备份可能在其他位置留存内容。
+## 屏幕与键盘
+
+应用通过 ScreenCaptureKit 截取选定的矩形区域，不采集音频，也不保存截图历史。各步骤的耗时只在当前浮窗中显示，关闭后即丢弃。主动复制或导出的内容可能通过系统剪贴板同步或备份保存在其他位置。
+
+应用使用 macOS 的全局快捷键注册机制。只有在设置页录制快捷键时，应用才会临时接收该窗口中的按键组合。录制结束或窗口失去焦点后，监听随即停止。保存的快捷键只包含键码和修饰键。
+
+浮窗显示时，应用会按需接收窗口外的鼠标点击，以便在用户点击空白处时收起浮窗。应用不在后台轮询剪贴板，也没有集成使用统计服务。
 
 ## 本机存储
 
-公开构建使用 `~/Library/Application Support/GlideLingo/`，配置目录权限为 0700，数据文件为 0600。使用相同账户且能访问文件的程序仍可读取。配置与草稿没有加密。
+从公开源码构建的应用将配置和最近一次翻译保存在 `~/Library/Application Support/GlideLingo/`。目录权限为 `0700`，文件权限为 `0600`。这些文件未经加密，使用同一账户且有文件访问权限的程序仍可读取。
 
-- `settings.json` 保存模型、地址、偏好、术语及可选的密钥。关闭「在本机保存所有服务的密钥」并保存会移除磁盘配置中的密钥，已输入的密钥可用到本次进程退出。可在对应服务点垃圾桶单独移除密钥。
-- `last-translation.json` 只保留最近一份输入内容、译文和语言。⌘N 清空记录。关闭「记住上次翻译与草稿」并保存会清理磁盘记录。
-- 窗口、外观和置顶偏好保存在应用的 UserDefaults 中。
+| 文件 | 保存内容 | 清除方法 |
+| --- | --- | --- |
+| `settings.json` | 模型、服务地址、偏好设置、术语表和可选的 API Key | 在「偏好与术语」中关闭「在本机保存所有服务的密钥」并保存。已输入的密钥可继续使用，直到退出应用。若只需移除一项，在对应服务的密钥栏点击垃圾桶并保存。 |
+| `last-translation.json` | 最近一次输入的原文、译文和目标语言 | 按 ⌘N 清空当前记录。若不再保留后续草稿，在「偏好与术语」中关闭「记住上次翻译与草稿」并保存。 |
 
-需要提交问题时，只使用虚构内容，不要附上上述文件、真实模型配置、用户目录、截图原件或完整日志。如果已公开密钥，请立即到服务商控制台撤销并重新创建。不要在公开 Issue 中发布漏洞细节，可通过仓库维护者公开提供的私下联系方式报告。
+快捷键、窗口位置、外观和置顶状态由 macOS 的 `UserDefaults` 保存。
+
+## 报告问题
+
+请用虚构内容复现问题。公开 Issue 中请勿附上密钥、配置文件、用户目录、私人截图或完整日志。密钥一旦公开，请立即在服务商控制台撤销并重新生成。
+
+涉及安全漏洞时，请通过维护者公布的私下联系方式报告，避免在公开 Issue 中披露漏洞细节。
 
 ## English
 
-Cloud providers receive your text and matching glossary entries. Screenshots are processed by Vision on-device unless you confirm DeepSeek OCR for that image. The app does not record audio or keep screenshot history. Secrets, preferences and the latest text draft are local plaintext files by default. Disable key storage and draft persistence in the second settings tab. A user with access to your account may read those files. Never attach real credentials or private data to bug reports.
+GlideLingo recognizes text on your Mac using Apple Vision. Cloud translation sends the text and matching glossary entries directly to the selected provider. Only DeepSeek’s optional OCR command uploads an image, and each upload requires confirmation. The app does not capture audio or keep screenshot history.
+
+Global shortcuts use macOS hotkey registration. The shortcut recorder listens in the settings window only while you assign a shortcut. It stores the key code and modifiers.
+
+By default, the app stores API keys and the latest draft in plaintext. Other programs with access to those files can read them. You can disable key storage and draft history separately under **偏好与术语**. Use fictional examples in bug reports. If you publish a key by accident, revoke it with the provider and generate a replacement.

@@ -1,6 +1,28 @@
 import AppKit
 import SwiftUI
 
+struct ShotTimings {
+    var capture: TimeInterval?
+    var recognition: TimeInterval?
+    var translation: TimeInterval?
+    var firstContent: TimeInterval?
+    var layout: TimeInterval?
+
+    var rows: [String] {
+        let steps = [
+            ("截屏", capture), ("文字识别", recognition), ("翻译总耗时", translation),
+            ("其中等待首次响应", firstContent), ("排版", layout),
+        ]
+        return steps.compactMap { label, duration in
+            guard let seconds = duration else { return nil }
+            let time =
+                seconds < 1
+                ? "\(max(1, Int((seconds * 1000).rounded()))) 毫秒" : String(format: "%.2f 秒", seconds)
+            return "\(label)    \(time)"
+        }
+    }
+}
+
 @MainActor
 final class Shot: ObservableObject {
     let local = AppleTranslator()
@@ -17,6 +39,16 @@ final class Shot: ObservableObject {
     private var closed = false
     @Published var blocks = [Block]()
     @Published var rendering: CGImage?
+    @Published var timings = ShotTimings()
+    private(set) var previewImage: CGImage?
+    private var previewTask: Task<Void, Never>?
+    private var draftBlocks = [Block]()
+    private var nextPreview = 0.0
+
+    var displayedImage: CGImage {
+        if original || peeking { return image }
+        return rendering ?? previewImage ?? image
+    }
     @Published var original = false
     @Published var peeking = false
     @Published var progress = ""
@@ -123,23 +155,62 @@ final class Shot: ObservableObject {
         toolbar.setFrame(CGRect(x: x, y: y, width: w, height: h), display: true)
     }
     func redraw() { canvas?.needsDisplay = true }
+    private func clearPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        draftBlocks = []
+        previewImage = nil
+        nextPreview = 0
+    }
+
+    private func receive(_ event: ScreenshotUpdate, since start: TimeInterval) {
+        guard !closed, !Task.isCancelled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        switch event {
+        case .firstContent:
+            if timings.firstContent == nil { timings.firstContent = now - start }
+        case .preview(let values):
+            guard !draftBlocks.isEmpty else { return }
+            for (key, value) in values {
+                if let index = Int(key), draftBlocks.indices.contains(index) {
+                    draftBlocks[index].translation = value
+                }
+            }
+            guard previewTask == nil, now >= nextPreview else { return }
+            nextPreview = now + 0.15
+            previewTask = Task { [image, draftBlocks] in
+                guard !Task.isCancelled else { return }
+                let preview = await Typeset.compose(image, draftBlocks)
+                guard !Task.isCancelled, !self.closed else { return }
+                self.previewImage = preview
+                self.previewTask = nil
+                self.redraw()
+            }
+        }
+    }
+
     func process(recognize: Bool = false, upload: Bool = false) {
         worker?.cancel()
+        clearPreview()
+        timings = ShotTimings(capture: recognize && blocks.isEmpty ? timings.capture : nil)
         failure = ""
         feedback = ""
         positionBar()
         let client = Desk.shared.client(for: local)
         let extractOnly = textOnly
         let destination = target
-        worker = Task {
+        worker = Task { [self] in
+            var startedStep = ProcessInfo.processInfo.systemUptime
             defer {
                 if !Task.isCancelled {
+                    self.clearPreview()
                     self.progress = ""
                     self.redraw()
                     self.positionBar()
                 }
             }
             do {
+                try Task.checkCancellation()
                 var items = self.blocks
                 if upload {
                     self.progress = "云端识别中…"
@@ -150,6 +221,9 @@ final class Shot: ObservableObject {
                     items = try await Recognition.local(self.image)
                 }
                 try Task.checkCancellation()
+                if recognize || upload {
+                    self.timings.recognition = ProcessInfo.processInfo.systemUptime - startedStep
+                }
                 guard !items.isEmpty else { throw Issue("请重新框选文字区域。") }
                 if self.rendering == nil {
                     self.blocks = items
@@ -157,9 +231,24 @@ final class Shot: ObservableObject {
                 }
                 guard !extractOnly, client.preferences.ready else { return }
                 self.progress = "翻译中…"
-                let translated = try await client.translateBlocks(items, to: destination)
+                // Preserve an earlier verified translation during a retry. Avoid a
+                // second full-size bitmap for unusually large images.
+                if self.rendering == nil && self.image.width * self.image.height <= 8_000_000 {
+                    self.draftBlocks = items
+                }
+                let sent = ProcessInfo.processInfo.systemUptime
+                startedStep = sent
+                let translated = try await client.translateBlocks(items, to: destination) {
+                    [weak self] event in
+                    self?.receive(event, since: sent)
+                }
                 try Task.checkCancellation()
-                let result = Typeset.render(self.image, translated)
+                let received = ProcessInfo.processInfo.systemUptime
+                self.timings.translation = received - sent
+                self.previewTask?.cancel()
+                let result = await Typeset.compose(self.image, translated)
+                try Task.checkCancellation()
+                self.timings.layout = ProcessInfo.processInfo.systemUptime - received
                 self.popover?.close()
                 self.blocks = translated
                 self.rendering = result
@@ -168,6 +257,12 @@ final class Shot: ObservableObject {
                 if upload || recognize { self.cloud = upload }
             } catch {
                 if !Task.isCancelled {
+                    let elapsed = ProcessInfo.processInfo.systemUptime - startedStep
+                    if self.timings.recognition == nil && (recognize || upload) {
+                        self.timings.recognition = elapsed
+                    } else if !self.blocks.isEmpty && !extractOnly && client.preferences.ready {
+                        self.timings.translation = elapsed
+                    }
                     if let old = self.lastSuccess { self.target = old }
                     self.failure = error.localizedDescription
                 }
@@ -277,6 +372,7 @@ final class Shot: ObservableObject {
         guard !closed else { return }
         closed = true
         worker?.cancel()
+        clearPreview()
         tipTask?.cancel()
         popover?.close()
         panel.removeChildWindow(toolbar)
@@ -363,7 +459,7 @@ final class PhotoView: NSView {
     }
     override func draw(_ dirtyRect: NSRect) {
         guard let shot else { return }
-        let photo = shot.showingOriginal ? shot.image : (shot.rendering ?? shot.image)
+        let photo = shot.displayedImage
         photo.appImage.draw(
             in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true,
             hints: [.interpolation: NSImageInterpolation.high])

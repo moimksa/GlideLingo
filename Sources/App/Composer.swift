@@ -1,20 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
-
-enum TranslationShortcut: UInt32, CaseIterable {
-    case input = 1
-    case capture
-    static let modifiers = UInt32(controlKey | shiftKey)
-    var code: UInt32 { UInt32(self == .input ? kVK_ANSI_A : kVK_ANSI_S) }
-    var keys: String { self == .input ? "⌃⇧A" : "⌃⇧S" }
-    var title: String { self == .input ? "输入翻译" : "截图翻译" }
-    static func local(_ event: NSEvent) -> Self? {
-        guard event.type == .keyDown,
-            event.modifierFlags.intersection([.command, .option, .control, .shift]) == [.control, .shift]
-        else { return nil }
-        return allCases.first { $0.code == UInt32(event.keyCode) }
-    }
-}
 
 // Keep the editor in place. Extra lines and the result unfold below it.
 struct ComposerSize: Equatable {

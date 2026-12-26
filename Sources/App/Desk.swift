@@ -23,7 +23,7 @@ final class BaseWindow: NSWindow {
     // Some input methods deliver keystrokes to the editor instead of the global handler.
     override func sendEvent(_ event: NSEvent) {
         if handleEditorReturn(event) { return }
-        if let shortcut = TranslationShortcut.local(event), attachedSheet == nil {
+        if attachedSheet == nil, let shortcut = Desk.shared.localShortcut(event) {
             if !event.isARepeat { Desk.shared.performShortcut(shortcut) }
             return
         }
@@ -73,10 +73,15 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         }
     }
     private var statusItem: NSStatusItem!
-    private var hotKeys = [EventHotKeyRef]()
+    private let hotKeys = HotKeyRegistry()
+    private var shortcutItems: [TranslationShortcut: NSMenuItem] = [:]
+    weak var shortcutRecorder: ShortcutRecorder?
+    @Published private(set) var bindings = ShortcutBindings.standard
+    @Published private(set) var unavailable = Set<TranslationShortcut>()
     private var keyHandler: EventHandlerRef?
     #if CHECKS
         private(set) var capturesRequested = 0
+        private(set) var lastCaptureWasTextOnly = false
     #endif
     var shot: Shot?
     private let selector = CropSelector()
@@ -149,8 +154,6 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
     }
     private var returnFromCapture = false
     private var hintTask: Task<Void, Never>?
-    private(set) var unavailable = [TranslationShortcut]()
-    var shortcutsFailed: Bool { !unavailable.isEmpty }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = nil
         #if !CHECKS
@@ -225,7 +228,7 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         #if CHECKS
             runChecks(self)
         #else
-            registerKeys()
+            restoreShortcuts()
             Recognition.preheat()
             show()
         #endif
@@ -269,8 +272,8 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
     func applicationWillTerminate(_ notification: Notification) {
         flushDraft()
         removeOutsideMonitor()
-        for ref in hotKeys { UnregisterEventHotKey(ref) }
-        hotKeys.removeAll()
+        shortcutRecorder?.stop()
+        hotKeys.stop()
         if let handler = keyHandler {
             RemoveEventHandler(handler)
             keyHandler = nil
@@ -411,6 +414,7 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         showSettings = true
     }
     func closeSettings(saved: Bool) {
+        shortcutRecorder?.stop()
         requestedProvider = nil
         if saved { appearance.save() } else { appearance = .load() }
         showSettings = false
@@ -462,6 +466,7 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
     func beginCapture(ocrOnly: Bool) {
         #if CHECKS
             capturesRequested += 1
+            lastCaptureWasTextOnly = ocrOnly
         #else
             guard !showSettings, main.attachedSheet == nil, NSApp.modalWindow == nil else {
                 show()
@@ -493,9 +498,12 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
                 let textOnly = self.selector.textOnly
                 self.captureTask = Task {
                     do {
+                        let started = ProcessInfo.processInfo.systemUptime
                         let img = try await Capture.image(rect: rect)
                         try Task.checkCancellation()
-                        self.openImage(img, at: rect, restore: self.returnFromCapture, extractOnly: textOnly)
+                        self.openImage(
+                            img, at: rect, restore: self.returnFromCapture, extractOnly: textOnly,
+                            captureDuration: ProcessInfo.processInfo.systemUptime - started)
                     } catch {
                         if !Task.isCancelled {
                             if !CGPreflightScreenCaptureAccess() {
@@ -529,8 +537,10 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         NSWorkspace.shared.open(
             URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }
-    func openImage(_ image: CGImage, at rect: CGRect? = nil, restore: Bool = true, extractOnly: Bool = false)
-    {
+    func openImage(
+        _ image: CGImage, at rect: CGRect? = nil, restore: Bool = true, extractOnly: Bool = false,
+        captureDuration: TimeInterval? = nil
+    ) {
         guard image.width * image.height <= 32_000_000 else {
             show()
             note("图片太大，建议分区截图。")
@@ -538,6 +548,7 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         }
         shot?.close(restore: false)
         let result = Shot(image: image, at: rect, restore: restore)
+        result.timings.capture = captureDuration
         shot = result
         hideMain()
         result.launch(extractOnly: extractOnly)
@@ -634,11 +645,15 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
             menu.addItem(item)
         }
         for shortcut in TranslationShortcut.allCases {
-            entry(
-                shortcut.title + "     " + shortcut.keys,
-                shortcut == .input ? #selector(showInput) : #selector(capture))
+            let selector: Selector
+            switch shortcut {
+            case .input: selector = #selector(showInput)
+            case .capture: selector = #selector(capture)
+            case .extract: selector = #selector(extractText)
+            }
+            entry(menuLabel(shortcut), selector)
+            shortcutItems[shortcut] = menu.items.last
         }
-        entry("截图取字", #selector(extractText))
         entry("导入图片…", #selector(importPhoto))
         menu.addItem(.separator())
         entry("设置…", #selector(openSettings), ",")
@@ -672,10 +687,33 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
         editRoot.submenu = edit
         NSApp.mainMenu = menuBar
     }
+    func menuLabel(_ action: TranslationShortcut) -> String {
+        guard let key = bindings[action] else { return action.title }
+        return action.title + "     " + key.label + (unavailable.contains(action) ? "（不可用）" : "")
+    }
+    private func updateShortcutItems() {
+        for (action, item) in shortcutItems { item.title = menuLabel(action) }
+    }
+    func localShortcut(_ event: NSEvent) -> TranslationShortcut? {
+        guard event.type == .keyDown, !showSettings, let action = bindings.action(for: HotKey(event)),
+            !unavailable.contains(action)
+        else { return nil }
+        return action
+    }
     func performShortcut(_ shortcut: TranslationShortcut) {
         switch shortcut {
         case .input: showInput()
         case .capture: if !selector.isSelecting { capture() }
+        case .extract: if !selector.isSelecting { extractText() }
+        }
+    }
+    private func handleHotKey(_ id: UInt32) {
+        guard let key = hotKeys.key(for: id), let action = bindings.action(for: key) else { return }
+        // An already registered combination arrives through Carbon instead of keyDown.
+        if let recorder = shortcutRecorder, recorder.isListening {
+            recorder.receive(key)
+        } else {
+            performShortcut(action)
         }
     }
     func installKeyHandler() -> OSStatus {
@@ -689,28 +727,50 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
                 guard let event,
                     GetEventParameter(
                         event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                        nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr, id.signature == 0x594A_494E
+                        nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                    id.signature == HotKeyRegistry.signature
                 else { return OSStatus(eventNotHandledErr) }
-                guard let shortcut = TranslationShortcut(rawValue: id.id) else {
-                    return OSStatus(eventNotHandledErr)
-                }
-                DispatchQueue.main.async { Desk.shared.performShortcut(shortcut) }
+                let token = id.id
+                DispatchQueue.main.async { Desk.shared.handleHotKey(token) }
                 return noErr
             }, 1, &type, nil, &keyHandler)
     }
+    func restoreShortcuts(from store: UserDefaults = .standard) {
+        hotKeys.stop()
+        bindings = .load(from: store)
+        registerKeys()
+    }
     private func registerKeys() {
-        let installed = installKeyHandler()
-        for shortcut in TranslationShortcut.allCases {
-            var key: EventHotKeyRef?
-            let result =
-                installed == noErr
-                ? RegisterEventHotKey(
-                    shortcut.code, TranslationShortcut.modifiers,
-                    EventHotKeyID(signature: 0x594A_494E, id: shortcut.rawValue), GetApplicationEventTarget(),
-                    0, &key) : installed
-            if result == noErr, let key { hotKeys.append(key) } else { unavailable.append(shortcut) }
+        unavailable =
+            installKeyHandler() == noErr
+            ? hotKeys.start(bindings)
+            : Set(TranslationShortcut.allCases.filter { bindings[$0] != nil })
+        updateShortcutItems()
+        if !unavailable.isEmpty {
+            let keys = TranslationShortcut.allCases.filter { unavailable.contains($0) }
+                .compactMap { bindings[$0]?.label }.joined(separator: "、")
+            note(keys + " 无法启用，可在「设置 → 快捷键」中更改。")
         }
-        if shortcutsFailed { note(unavailable.map(\.keys).joined(separator: "、") + " 无法注册，请从菜单栏启动翻译。") }
+    }
+
+    func saveSettings(
+        _ config: Preferences, shortcuts: ShortcutBindings,
+        store: UserDefaults = .standard
+    ) throws {
+        let savePreferences = { if config != self.preferences { try self.apply(config) } }
+        guard shortcuts != bindings else {
+            try savePreferences()
+            if !unavailable.isEmpty { registerKeys() }
+            return
+        }
+        guard installKeyHandler() == noErr else { throw Issue("无法启用全局快捷键，请重新打开 GlideLingo。") }
+        try hotKeys.replace(with: shortcuts) {
+            try savePreferences()
+            try shortcuts.save(to: store)
+        }
+        bindings = shortcuts
+        unavailable = []
+        updateShortcutItems()
     }
 }
 

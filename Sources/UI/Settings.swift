@@ -8,6 +8,7 @@ struct KeySheet: View {
         case keys = "快捷键"
     }
     @ObservedObject var d: Desk
+    @StateObject private var shortcuts: ShortcutRecorder
     @State private var draft: Preferences
     @State private var tab: Tab = .services
     @State private var message = ""
@@ -20,6 +21,7 @@ struct KeySheet: View {
     private var provider: Provider { draft.provider }
     init(d: Desk, starting tab: Tab = .services) {
         self.d = d
+        _shortcuts = StateObject(wrappedValue: ShortcutRecorder(d.bindings))
         var options = d.preferences
         if let id = d.requestedProvider { options.provider = id }
         self._draft = State(initialValue: options)
@@ -56,7 +58,7 @@ struct KeySheet: View {
                         Spacer()
                         if !canCapture { Button("打开系统设置…") { d.openScreenPrivacy() }.buttonStyle(.link) }
                     }.font(.system(size: 12)).foregroundStyle(.secondary)
-                case .keys: shortcuts
+                case .keys: ShortcutSettings(d: d, editor: shortcuts)
                 }
             }.frame(maxWidth: .infinity, minHeight: 230, alignment: .topLeading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -87,8 +89,15 @@ struct KeySheet: View {
             canCapture = CGPreflightScreenCaptureAccess()
         }
         .onChange(of: draft) { _, _ in cancelCheck() }
-        .onChange(of: tab) { _, _ in cancelCheck() }
-        .onDisappear { check?.cancel() }
+        .onChange(of: tab) { _, _ in
+            shortcuts.stop()
+            cancelCheck()
+        }
+        .onChange(of: shortcuts.draft) { _, _ in cancelCheck() }
+        .onDisappear {
+            shortcuts.stop()
+            check?.cancel()
+        }
         .confirmationDialog(
             "移除 \(provider.title) 的密钥？保存后生效。", isPresented: $forget, titleVisibility: .visible
         ) {
@@ -197,28 +206,6 @@ struct KeySheet: View {
         }
     }
 
-    private var shortcuts: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            shortcut(TranslationShortcut.input.title, TranslationShortcut.input.keys)
-            shortcut(TranslationShortcut.capture.title, TranslationShortcut.capture.keys)
-            shortcut("截图只取字", "松开鼠标时按住 ⌥")
-            shortcut("翻译 / 换行", "↩   /   ⇧↩")
-            shortcut("窗口置顶", "⇧⌘P")
-            shortcut("新翻译", "⌘N")
-            shortcut("查看原图", "按住空格")
-            shortcut("复制当前文字 / 双语", "⌘C   /   ⇧⌘C")
-            shortcut("关闭浮窗", "Esc")
-            if d.shortcutsFailed { Text("快捷键被占用，可从菜单栏启动。").foregroundStyle(.orange) }
-        }
-    }
-    private func shortcut(_ action: String, _ symbol: String) -> some View {
-        HStack {
-            Text(action)
-            Spacer()
-            Text(symbol).monospaced().foregroundStyle(.secondary)
-        }
-    }
-
     private func cancelCheck() {
         check?.cancel()
         testing = false
@@ -266,7 +253,8 @@ struct KeySheet: View {
     }
     private func commit() {
         do {
-            try d.apply(normalized())
+            let config = try draft == d.preferences ? draft : normalized()
+            try d.saveSettings(config, shortcuts: shortcuts.draft)
             d.closeSettings(saved: true)
         } catch {
             failure = true

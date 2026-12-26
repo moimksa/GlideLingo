@@ -254,6 +254,12 @@ private struct Pixels {
 }
 
 enum Typeset {
+    // Each render has an independent bitmap and graphics context. Keep text
+    // measurement and compositing off the main actor, including the final pass.
+    static func compose(_ image: CGImage, _ blocks: [Block]) async -> CGImage {
+        autoreleasepool { render(image, blocks) }
+    }
+
     static func bitmap(size: CGSize, draw: () -> Void) -> CGImage {
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height),
