@@ -1,0 +1,26 @@
+name: Bug report · 问题反馈
+description: Report a reproducible bug without sharing private data.
+body:
+  - type: markdown
+    attributes:
+      value: "请用虚构示例。不要附上密钥、配置、个人通信、完整日志或含有私密数据的截图。Never include credentials, private text or personal screenshots."
+  - type: input
+    id: version
+    attributes:
+      label: GlideLingo & macOS version / 版本
+      placeholder: "0.6.0 · macOS 26"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps / 复现步骤
+      description: "Include the provider name only. Do not share API keys, endpoint URLs or prompts."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual result / 预期与实际表现
+    validations:
+      required: true
