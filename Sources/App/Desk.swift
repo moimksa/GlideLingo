@@ -51,6 +51,7 @@ final class BaseWindow: NSWindow {
 @main
 enum Entry {
     @MainActor static func main() {
+        if OCRWorker.runIfRequested() { return }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.delegate = Desk.shared
@@ -94,11 +95,13 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
     let local = AppleTranslator()
     @Published var preferences = Preferences()
     var requestedProvider: Provider?
-    func client(for bridge: AppleTranslator, with config: Preferences? = nil) -> TranslationClient {
+    func client(
+        for bridge: AppleTranslator, with config: Preferences? = nil, screenshot: Bool = false
+    ) -> TranslationClient {
         #if CHECKS
             TranslationClient(config ?? preferences, local: bridge, session: TransportFixture.session)
         #else
-            TranslationClient(config ?? preferences, local: bridge)
+            TranslationClient(config ?? preferences, local: bridge, screenshot: screenshot)
         #endif
     }
     func apply(_ config: Preferences) throws {
@@ -510,7 +513,7 @@ final class Desk: NSObject, ObservableObject, NSApplicationDelegate, NSWindowDel
                                 self.permission()
                             } else {
                                 self.show()
-                                self.note("截屏失败，请检查屏幕录制权限或尝试导入图片。")
+                                self.note((error as? Issue)?.message ?? "截屏失败，请重新框选或粘贴图片。")
                             }
                         }
                     }

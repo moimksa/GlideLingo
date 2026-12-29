@@ -9,20 +9,50 @@ struct Bar: View {
         VStack(spacing: 0) {
             if !shot.failure.isEmpty {
                 HStack(spacing: 7) {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                    if shot.stoppedByUser {
+                        Image(systemName: "stop.circle").foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                    }
                     Text(shot.failure).font(.system(size: 12)).lineLimit(2).help(shot.failure)
                     Spacer(minLength: 3)
-                    Button("重试") { shot.process(recognize: shot.blocks.isEmpty) }.disabled(shot.active)
+                    Button(shot.retryLabel) { shot.retry() }.disabled(shot.active)
+                        .foregroundStyle(Color.accentColor)
+                        .help(shot.useWholeRetry ? "用已识别的文字重新请求完整译文，可能产生费用。" : "重试当前步骤")
                     GlyphButton(system: "xmark", label: "关闭提示", width: 22, size: 10) {
                         shot.failure = ""
                         shot.positionBar()
+                    }
+                }.padding(.horizontal, 15).frame(height: 44)
+            } else if shot.offersRepair {
+                HStack(spacing: 7) {
+                    Image(systemName: "character.bubble").foregroundStyle(.secondary)
+                    Text("有 \(shot.untranslated.count) 段仍是英文")
+                    Spacer()
+                    Button("补译") { shot.process(repair: true) }
+                        .foregroundStyle(Color.accentColor)
+                        .help("仅重新翻译这些段落。使用云端服务可能产生费用。")
+                    GlyphButton(system: "xmark", label: "忽略提示", width: 22, size: 10) {
+                        shot.dismissRepair()
                     }
                 }.padding(.horizontal, 15).frame(height: 44)
             }
             HStack(spacing: 6) {
                 if shot.active {
                     ProgressView().controlSize(.small).padding(.leading, 8)
-                    Text(shot.progress).lineLimit(1)
+                    Text(shot.progress).lineLimit(1).layoutPriority(1)
+                    if shot.canStop, let start = shot.translationStart {
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            let elapsed = Int(ProcessInfo.processInfo.systemUptime - start)
+                            if elapsed >= 3 {
+                                Text("\(elapsed) 秒").font(.system(size: 11)).monospacedDigit()
+                                    .foregroundStyle(.secondary).fixedSize()
+                            }
+                        }.fixedSize()
+                        GlyphButton(system: "stop.circle", label: "停止翻译，保留原文", width: 25, size: 16) {
+                            shot.stopTranslation()
+                        }
+                    }
                 } else if shot.textOnly && !shot.blocks.isEmpty {
                     Button {
                         shot.translateExtraction()
@@ -53,14 +83,15 @@ struct Bar: View {
                 Spacer(minLength: 1)
                 if !shot.feedback.isEmpty {
                     Label(shot.feedback, systemImage: "checkmark").lineLimit(1)
-                } else if !shot.blocks.isEmpty && !shot.active {
+                } else if !shot.blocks.isEmpty {
+                    let source = shot.showingOriginal
                     Button {
-                        shot.copy(!shot.showingOriginal)
+                        shot.copy(!source)
                     } label: {
-                        Label(shot.showingOriginal ? "复制原文" : "复制译文", systemImage: "doc.on.doc")
+                        Label(source ? "复制原文" : "复制译文", systemImage: "doc.on.doc")
                             .labelStyle(.titleAndIcon)
                             .padding(.horizontal, 9).frame(height: 31)
-                    }.buttonStyle(QuietButton()).help(shot.showingOriginal ? "复制识别的文字  ⌘C" : "复制全部译文  ⌘C")
+                    }.buttonStyle(QuietButton()).fixedSize().help(source ? "复制识别的文字  ⌘C" : "复制全部译文  ⌘C")
                 }
                 more
                 Divider().frame(height: 16).padding(.horizontal, 2)
@@ -106,11 +137,24 @@ struct Bar: View {
                 Button("保存译图…") { shot.save() }
             }
             Divider()
+            if shot.canUseApple {
+                Button("本次用 Apple 翻译…") { shot.useAppleOnce() }
+                    .help("停止当前请求，使用已识别的原文。首次使用可能需要下载语言包。")
+                if desk.preferences.provider == .deepseek {
+                    Button("查看 DeepSeek 服务状态…") {
+                        if let url = URL(string: "https://status.deepseek.com/") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+                Divider()
+            }
             if !shot.textOnly {
                 Button("重新翻译") { shot.process(recognize: shot.blocks.isEmpty) }.disabled(
                     shot.active || shot.needsKey)
             }
-            Button("本机重识别") { shot.process(recognize: true) }.disabled(shot.active)
+            Button("本机重识别") { shot.process(recognize: true, retryAccurate: true) }
+                .disabled(shot.active)
             if !shot.textOnly && desk.preferences.provider == .deepseek {
                 Button("云端重识别…") { shot.confirmCloud() }.disabled(shot.active)
             }

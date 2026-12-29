@@ -12,9 +12,14 @@ GlideLingo 默认在 Mac 上识别截图中的文字。识别完成后，原文�
 | Apple 翻译 | macOS 在本机翻译文字，所需的语言包由系统管理。 |
 | 其他翻译服务 | 应用将翻译指令、原文和匹配的术语发给所选服务。原文可能来自输入框，也可能来自图片。需要密钥时，应用通过请求头进行身份验证。 |
 | DeepSeek 云端重识别 | 每次确认后才会上传图片。截图只上传选区，导入的图片则整张上传。识别完成后，应用再将识别出的文字提交给 DeepSeek 翻译。 |
-| 测试连接 | 发送示例单词 `Hello`，不附带草稿或术语表。 |
+| 截图备用 | 启用后，主服务超时、断线或繁忙时，应用会把失败批次的文字和匹配术语交给指定的备用模型。备用服务不会收到图片。Apple 翻译只在本机处理文字。 |
+| 测试连接或测试备用 | 发送示例单词 `Hello`，不附带草稿或术语表。 |
 
-GlideLingo 直接连接所选服务，没有自建中转服务器。请求失败时，应用不会改用其他服务。即使接口地址指向本机，也需要确认服务本身是否会将请求转发到云端。
+备用翻译默认关闭。每批最多切换一次，两次请求可能分别计费。同一服务的不同模型共用该服务的密钥。不同服务分别保存密钥。即使接口地址指向本机，也需要确认服务本身是否会将请求转发到云端。
+
+在截图浮窗中选择「本次用 Apple 翻译」会停止当前云端翻译，并将现有原文交给系统翻译。已经发出的请求无法撤回，服务商仍可能计费。应用只有在你选择「查看 DeepSeek 服务状态」时才会在浏览器打开官方状态页，链接不含截图内容或密钥。
+
+主服务和备用服务可以分别选择「跟随系统代理」或「直连」。直连只跳过该项请求的系统代理，服务商可能看到当前网络的出口地址。VPN 仍可能接管流量。测试时沿用对应服务的设置，DeepSeek 云端重识别沿用主服务的设置。GlideLingo 不会更改 macOS 的网络设置。
 
 ## 屏幕与键盘
 
@@ -44,6 +49,10 @@ GlideLingo 直接连接所选服务，没有自建中转服务器。请求失败
 ## English
 
 GlideLingo recognizes text on your Mac using Apple Vision. Cloud translation sends the text and matching glossary entries directly to the selected provider. Only DeepSeek’s optional OCR command uploads an image, and each upload requires confirmation. The app does not capture audio or keep screenshot history.
+
+Screenshot backup is off by default. A timeout, interrupted connection or temporary service error can send the failed batch of recognized text and matching glossary entries to your chosen backup. The image stays out of the backup request. Models from the same provider share its API key. Each batch gets at most one backup request. Both requests may incur charges. Typed translations and OCR never trigger this fallback.
+
+Primary and backup connections have independent proxy settings. Choosing **直连** bypasses your system proxy for that connection and may expose your network’s public IP address to the provider. A VPN may still route the traffic. Tests use the corresponding connection settings. Approved DeepSeek cloud OCR uses the primary connection.
 
 Global shortcuts use macOS hotkey registration. The shortcut recorder listens in the settings window only while you assign a shortcut. It stores the key code and modifiers.
 

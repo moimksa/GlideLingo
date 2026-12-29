@@ -33,11 +33,12 @@ enum Provider: String, CaseIterable, Codable, Identifiable {
         case .deepseek: return "deepseek-flash"
         case .openai: return "gpt-4.1-mini"
         case .gemini: return "gemini-3.5-flash-lite"
-        case .qwen: return "qwen-plus"
+        case .qwen: return "qwen3.7-flash"
         case .ollama: return "qwen2.5:7b"
         case .custom: return ""
         }
     }
+    var allowsProxyChoice: Bool { self != .apple && self != .ollama }
     var requiresKey: Bool { ![.ollama, .apple, .custom].contains(self) }
     var registration: URL? {
         let url: String
@@ -65,10 +66,26 @@ enum Tone: String, CaseIterable, Codable {
     }
 }
 
+// Model and connection belong to a role. The credential and endpoint always
+// belong to the service, even if two roles use different models.
+struct BackupOptions: Codable, Equatable {
+    var model = ""
+    var directConnection = false
+}
+
 struct ServiceProfile: Codable, Equatable {
     var model = ""
     var key = ""
     var endpoint = ""
+    // Optional fields keep profiles written by older versions decodable.
+    var directConnection: Bool?
+    var wholeScreenshot: Bool?
+    var backupProvider: Provider?
+    var backupOptions: [String: BackupOptions]?
+    var switchDelay: Int?
+    // Compatibility with the original DeepSeek → Qwen setting.
+    var useQwenBackup: Bool?
+    var qwenSwitchSeconds: Int?
     mutating func changeEndpoint(_ value: String) {
         if endpoint.cleaned != value.cleaned { key = "" }
         endpoint = value
@@ -91,12 +108,110 @@ struct Preferences: Codable, Equatable {
         get { self[provider] }
         set { self[provider] = newValue }
     }
+    var directConnection: Bool {
+        provider == .ollama || (provider.allowsProxyChoice && selected.directConnection == true)
+    }
+    var wholeDeepSeek: Bool { provider == .deepseek && selected.wholeScreenshot == true }
+    var backupProvider: Provider? {
+        get {
+            guard provider != .apple else { return nil }
+            if let id = selected.backupProvider { return id }
+            return provider == .deepseek && selected.useQwenBackup == true ? .qwen : nil
+        }
+        set {
+            // Take a snapshot when first selected. Later changes to the main
+            // model of that service won't change an existing backup.
+            if let id = newValue, id != .apple, selected.backupOptions?[id.rawValue] == nil {
+                let initial = self[backupFor: id]
+                self[backupFor: id] = initial
+            }
+            selected.useQwenBackup = nil
+            selected.backupProvider = newValue
+        }
+    }
+    subscript(backupFor id: Provider) -> BackupOptions {
+        get {
+            if let options = selected.backupOptions?[id.rawValue] { return options }
+            if provider == .deepseek && id == .qwen && selected.useQwenBackup == true {
+                return BackupOptions()
+            }
+            return BackupOptions(model: self[id].model, directConnection: self[id].directConnection == true)
+        }
+        set {
+            var options = selected.backupOptions ?? [:]
+            options[id.rawValue] = newValue
+            selected.backupOptions = options
+        }
+    }
+
+    static let defaultSwitchSeconds = 3
+    static let switchSecondsRange = 1...60
+    var switchSeconds: Int {
+        get {
+            guard let value = selected.switchDelay ?? selected.qwenSwitchSeconds,
+                Self.switchSecondsRange.contains(value)
+            else { return Self.defaultSwitchSeconds }
+            return value
+        }
+        set {
+            selected.switchDelay =
+                min(Self.switchSecondsRange.upperBound, max(Self.switchSecondsRange.lowerBound, newValue))
+            selected.qwenSwitchSeconds = nil
+        }
+    }
+
+    // An unavailable backup must never shorten the primary request.
+    var backupDelay: TimeInterval? {
+        guard backupProvider != nil, (try? backupConfiguration()) != nil else { return nil }
+        return TimeInterval(switchSeconds)
+    }
+
+    func backupConfiguration() throws -> Preferences {
+        guard let id = backupProvider else { throw Issue("请先选择截图备用服务。") }
+        if id == .apple { return Preferences(provider: .apple, saveKeys: false) }
+        let options = self[backupFor: id]
+        var backup = Preferences(provider: id, tone: tone, glossary: glossary, saveKeys: false)
+        backup.selected = ServiceProfile(
+            model: options.model.cleaned, key: self[id].key.cleaned,
+            endpoint: self[id].endpoint.cleaned, directConnection: options.directConnection)
+        if id != provider, !backup.selected.key.isEmpty, backup.selected.key == selected.key.cleaned {
+            throw Issue("请为不同的翻译服务分别填写密钥。")
+        }
+        try backup.validate()
+        if backup.model == model, backup.directConnection == directConnection,
+            try backup.destination() == destination()
+        {
+            throw Issue("备用和主服务相同，请换一个模型或连接方式。")
+        }
+        return backup
+    }
+
+    // A change of destination invalidates previous consent to send text there.
+    mutating func clearBackups(using id: Provider) {
+        for p in Provider.allCases where self[p].backupProvider == id {
+            self[p].backupProvider = nil
+        }
+        if id == .qwen && self[.deepseek].useQwenBackup == true { self[.deepseek].useQwenBackup = nil }
+    }
+
+    mutating func changeCustomEndpoint(_ value: String) {
+        if self[.custom].endpoint.cleaned != value.cleaned {
+            let editingBackup = backupProvider == .custom
+            clearBackups(using: .custom)
+            if editingBackup { backupProvider = .custom }
+        }
+        self[.custom].changeEndpoint(value)
+    }
+
     var ready: Bool { (try? validate()) != nil }
     var model: String { selected.model.cleaned.isEmpty ? provider.defaultModel : selected.model.cleaned }
     var diskCopy: Preferences {
         guard !saveKeys else { return self }
         var copy = self
-        for p in Provider.allCases where copy.profiles[p.rawValue] != nil { copy[p].key = "" }
+        for p in Provider.allCases where copy.profiles[p.rawValue] != nil {
+            if !copy[p].key.isEmpty { copy.clearBackups(using: p) }
+            copy[p].key = ""
+        }
         return copy
     }
     func validate() throws {

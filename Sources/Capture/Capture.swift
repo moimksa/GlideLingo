@@ -261,6 +261,57 @@ enum Capture {
         let rate = NSScreen.screens.first { $0.frame.contains(center) }?.maximumFramesPerSecond ?? 60
         CATransaction.flush()
         try await Task.sleep(nanoseconds: settleNanoseconds(refreshRate: rate))
-        return try await SCScreenshotManager.captureImage(in: cgRect)
+        return try await waitForImage { completion in
+            SCScreenshotManager.captureImage(in: cgRect, completionHandler: completion)
+        }
+    }
+
+    // ScreenCaptureKit can call back with neither an image nor an error. Swift's
+    // synthesized async bridge traps on this combination before catch can run.
+    private final class Pending: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<CGImage, Error>?
+
+        func install(_ value: CheckedContinuation<CGImage, Error>) {
+            lock.withLock { continuation = value }
+        }
+
+        func finish(_ result: Result<CGImage, Error>) {
+            let pending = lock.withLock {
+                defer { continuation = nil }
+                return continuation
+            }
+            pending?.resume(with: result)
+        }
+    }
+
+    @MainActor static func waitForImage(
+        timeout: TimeInterval = 4,
+        start: (@escaping @Sendable (CGImage?, Error?) -> Void) -> Void
+    ) async throws -> CGImage {
+        let pending = Pending()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending.install(continuation)
+                guard !Task.isCancelled else {
+                    pending.finish(.failure(CancellationError()))
+                    return
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    pending.finish(.failure(Issue("截屏超时，请重新框选或粘贴图片。")))
+                }
+                start { image, error in
+                    if let error {
+                        pending.finish(.failure(error))
+                    } else if let image {
+                        pending.finish(.success(image))
+                    } else {
+                        pending.finish(.failure(Issue("系统没有返回截图，请重新框选或粘贴图片。")))
+                    }
+                }
+            }
+        } onCancel: {
+            pending.finish(.failure(CancellationError()))
+        }
     }
 }

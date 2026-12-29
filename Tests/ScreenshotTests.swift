@@ -2,10 +2,11 @@ import AppKit
 
 extension TransportFixture {
     // Deliver the first delta separately to exercise previews on a slow connection.
-    func streamFixture(_ user: String, mode: String?, status: Int) {
+    func streamFixture(_ user: String, mode: String?, status: Int, prompt: String) {
         let input = try! JSONDecoder().decode([String: String].self, from: Data(user.utf8))
         let keys = input.keys.sorted()
         let first = keys.first!
+        precondition(mode != "Bearer whole")
         let frame = HTTPURLResponse(
             url: request.url!, statusCode: status, httpVersion: nil,
             headerFields: ["Content-Type": "text/event-stream"])!
@@ -16,10 +17,59 @@ extension TransportFixture {
             let data = try! JSONSerialization.data(withJSONObject: ["choices": [choice]])
             return Data("data: ".utf8) + data + Data("\r\n\r\n".utf8)
         }
-        let reply = Dictionary(uniqueKeysWithValues: keys.map { ($0, "译文第\($0)段") })
+        if mode == "Bearer ds-test" {
+            precondition(input == ["0": "Hello"] && !prompt.contains("never-send"))
+        }
+        if mode == "Bearer silent" { return }
+        if mode == "Bearer json-only" {
+            client?.urlProtocol(self, didLoad: chunk(#"{"0":""#))
+            return
+        }
+        if mode == "Bearer fail-second", keys == ["36"] {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        if mode == "Bearer ds-test" {
+            let delivered = chunk(#"{"0":"你好"}"#, reason: "stop") + Data("data: [DONE]\n\n".utf8)
+            let finish = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self, didLoad: delivered)
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            completion = finish
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: finish)
+            return
+        }
+        if mode == "Bearer keepalive" || mode == "Bearer partial-stall" {
+            if mode == "Bearer partial-stall" {
+                client?.urlProtocol(self, didLoad: chunk(#"{"0":"预览中的内容"#))
+            }
+            let tick = Data(": keep-alive\n\n".utf8) + chunk("   ")
+            let heartbeat = DispatchSource.makeTimerSource(queue: .main)
+            heartbeat.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self, didLoad: tick)
+            }
+            heartbeat.schedule(deadline: .now(), repeating: 0.02)
+            heartbeat.resume()
+            self.heartbeat = heartbeat
+            return
+        }
+        var reply = Dictionary(uniqueKeysWithValues: keys.map { ($0, "译文第\($0)段") })
+        if mode == "Bearer english-page" {
+            precondition(prompt.contains("目标语言是简体中文") && !prompt.contains("译成英语"))
+            precondition(input.values.contains { $0.lowercased().contains("moon") })
+        } else if mode == "Bearer missed" {
+            precondition(input.count == 3 && prompt.contains("目标语言是简体中文"))
+            reply["1"] = input["1"]
+        } else if mode == "Bearer repair" {
+            precondition(input == ["0": Sample.input] && prompt.contains("补译") && prompt.contains("简体中文"))
+            reply["0"] = Sample.chinese
+        }
         let encoded = try! JSONSerialization.data(withJSONObject: reply, options: .sortedKeys)
-        let prefix = "{\"" + first + "\":\"译文第"
-        let rest = String(decoding: encoded, as: UTF8.self).dropFirst(prefix.count)
+        let json = String(decoding: encoded, as: UTF8.self)
+        let prefix = String(json.prefix(9))
+        let rest = json.dropFirst(prefix.count)
         client?.urlProtocol(self, didLoad: Data(": keep-alive\n\n".utf8) + chunk("") + chunk(prefix))
         var tail = chunk(mode == "Bearer missing" ? "\"}" : String(rest))
         tail += chunk("", reason: mode == "Bearer limit" ? "length" : "stop")
@@ -30,7 +80,13 @@ extension TransportFixture {
             self.client?.urlProtocolDidFinishLoading(self)
         }
         completion = finish
-        let delay = mode == "Bearer slow" ? 0.45 : (mode == "Bearer many" && first == "0" ? 0.15 : 0.01)
+        let delay: Double
+        switch mode {
+        case "Bearer gradual": delay = 1.35
+        case "Bearer slow": delay = 0.45
+        case "Bearer many" where first == "0": delay = 0.15
+        default: delay = 0.01
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: finish)
     }
 }
@@ -64,6 +120,7 @@ extension TransportFixture {
     var finishedOutOfOrder = false
     let many = try await api.translateBlocks(Array(repeating: blocks[0], count: 73), to: .zh) { event in
         switch event {
+        case .response, .keepAlive, .backupStarted, .backupFinished: break
         case .firstContent: firstChunks += 1
         case .preview(let pairs):
             if pairs["36"] == "译文第36段", firstChunks == 2 { finishedOutOfOrder = true }
@@ -96,7 +153,8 @@ extension TransportFixture {
     for _ in 0..<300 where shot.active { try await Task.sleep(nanoseconds: 5_000_000) }
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     precondition(shot.hasResult && shot.previewImage == nil && shot.blocks[1].translation == "译文第1段")
-    precondition(shot.timings.rows.count == 3 && shot.timings.firstContent! < shot.timings.translation!)
+    precondition(shot.timings.rows.count == 4 && shot.timings.firstContent! < shot.timings.translation!)
+    precondition(shot.timings.response! <= shot.timings.firstContent!)
     let good = shot.rendering
     desk.preferences = .fixture("cut")
     shot.process()
@@ -117,5 +175,94 @@ extension TransportFixture {
     try await Task.sleep(nanoseconds: 490_000_000)
     precondition(cancelled.previewImage == nil && !cancelled.hasResult && desk.shot == nil)
     print("PASS closing a streaming screenshot discards unfinished work")
+    fflush(stdout)
+}
+
+@MainActor func checkScreenshotDirection(_ desk: Desk, inspect: (Shot) async throws -> Void) async throws {
+    let previous = desk.target
+    let config = desk.preferences
+    defer {
+        desk.shot?.close()
+        desk.target = previous
+        desk.preferences = config
+    }
+    func waitForResult(_ shot: Shot) async throws {
+        for _ in 0..<500 where shot.active {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard !shot.active else { throw Issue("Screenshot test timed out") }
+    }
+
+    // Reproduce reading an English paper with a Chinese-to-English draft open.
+    desk.target = .en
+    desk.preferences = .fixture("english-page")
+    let page = Shot(image: Sample.original, at: nil, restore: false)
+    desk.shot = page
+    precondition(page.target == .auto && desk.target == .en)
+    let before = TransportFixture.received
+    page.launch()
+    try await waitForResult(page)
+    precondition(page.failure.isEmpty && page.hasResult && !page.offersRepair, page.failure)
+    precondition(page.blocks.count > 1 && page.blocks.allSatisfy { $0.translation.hasPrefix("译文") })
+    precondition(TransportFixture.received == before + 1)
+    page.target = .fr
+    page.close()
+    print(
+        "PASS real Vision English screenshot with English editor target, explicit Chinese prompt and a single simulated request"
+    )
+    fflush(stdout)
+
+    let mixed = Target.auto.screenshotInstruction(for: [Sample.input, Sample.chinese])
+    precondition(mixed.contains("译成英语") && mixed.contains("译成简体中文"))
+    precondition(Target.en.screenshotInstruction(for: [Sample.input]) == Target.en.instruction)
+    precondition(Target.traditional.screenshotInstruction(for: [Sample.input]).contains("繁体中文"))
+    var technical = [
+        "OpenAI", "API CPU GPU", "x = y + z", "https://example.org/how/to/test", "New York City",
+    ].map { text in
+        Block(text: text, box: .zero, lines: [], height: 20, translation: text)
+    }
+    technical.append(
+        Block(text: Sample.chinese, box: .zero, lines: [], height: 20, translation: Sample.input))
+    precondition(Target.auto.untranslatedEnglish(in: technical).isEmpty)
+    let paraphrase = Block(
+        text: Sample.input, box: .zero, lines: [], height: 20,
+        translation: "The Moon reflects light from the Sun.")
+    precondition(Target.auto.untranslatedEnglish(in: [paraphrase]) == [0])
+    precondition(Target.en.untranslatedEnglish(in: [paraphrase]).isEmpty)
+    print("PASS mixed-language direction, explicit overrides, names, formulas and English paraphrases")
+    desk.preferences = .fixture("missed")
+    let shot = Shot(image: Sample.original, at: nil, restore: false)
+    desk.shot = shot
+    precondition(shot.target == .auto && desk.target == .en)
+    shot.blocks = Sample.blocks.map {
+        var copy = $0
+        copy.translation = ""
+        return copy
+    }
+    shot.launch(recognize: false)
+    let n = TransportFixture.received
+    shot.process()
+    try await waitForResult(shot)
+    precondition(shot.untranslated == [1] && shot.offersRepair && shot.toolbar.frame.height == 96)
+    try await inspect(shot)
+    precondition(TransportFixture.received == n + 1)
+    let good = shot.rendering
+    let confirmed = shot.blocks.map(\.translation)
+    desk.preferences = .fixture("cut")
+    shot.process(repair: true)
+    try await waitForResult(shot)
+    precondition(
+        !shot.failure.isEmpty && shot.rendering === good && shot.blocks.map(\.translation) == confirmed)
+    desk.preferences = .fixture("repair")
+    shot.retry()
+    try await waitForResult(shot)
+    precondition(!shot.offersRepair && shot.failure.isEmpty && shot.toolbar.frame.height == 52)
+    precondition(shot.blocks.map(\.translation) == [confirmed[0], Sample.chinese, confirmed[2]])
+    precondition(shot.blocks.map(\.box) == Sample.blocks.map(\.box))
+    precondition(TransportFixture.received == n + 3 && desk.target == .en)
+    shot.close()
+    print(
+        "PASS manual repair sends only the untranslated region, preserves coordinates and survives interruption"
+    )
     fflush(stdout)
 }

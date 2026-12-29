@@ -40,7 +40,17 @@ The build script signs the app locally with an ad hoc signature. If macOS asks f
 
 Press **Control + Shift + S** and drag over the passage. Release the mouse to translate. Hold Space to see the original and release it to return to the translation. Click a paragraph to read both versions or copy either one.
 
-With DeepSeek, the overlay previews the translation as it arrives. You can copy or export the result once GlideLingo has checked that each paragraph has a match. Open **⋯ → 本次耗时** to see how much time each step took. The wait for the first response is part of the translation time.
+Each new screenshot starts in automatic mode, regardless of the language selected in the text editor. English passages are translated into Simplified Chinese and Chinese passages into English. A language you choose in the overlay applies only to that image. If an English passage appears untranslated, click **补译** to retry only the flagged passages. Your provider may charge for this request.
+
+The overlay shows **本机识别中** while your Mac reads the image. If multilingual recognition stalls, GlideLingo switches to a faster local mode best suited to English. Once the overlay shows **等待 DeepSeek 响应**, you can copy the original while the translation arrives. Open **⋯ → 本次耗时** to check the timing of each step.
+
+Under **设置 → 翻译服务**, choose a primary provider and an optional screenshot backup (**截图备用**). For example, DeepSeek can connect directly while Qwen uses your Mac’s proxy settings. You can also choose two models from the same provider. Each primary provider remembers its own backup and switch time.
+
+Backup is off by default. Once enabled, the default wait is 3 seconds, adjustable from 1 to 60 seconds. DeepSeek streaming waits for the first translation. Other modes wait for the full batch. Only the failed batch goes to the backup, and both requests may incur charges. Open **⋯ → 本次耗时** to see when and why GlideLingo switched.
+
+If DeepSeek is slow, choose **⋯ → 本次用 Apple 翻译** to use Apple Translation for this request. Your Mac may prompt you to download a language pack. Your default provider stays the same.
+
+You can also click the stop button to keep the recognized text. **完整重试** sends that text again and waits for a complete response per batch. This can incur another charge. To use this mode for every DeepSeek screenshot, select **完整返回** under **设置 → 翻译服务 → 截图译文**.
 
 To copy text from an image without translating it, hold **Option** as you release the mouse. Apple Vision reads the text on your Mac. The app only requests a translation if you click **翻译**.
 

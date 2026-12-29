@@ -4,22 +4,31 @@ import SwiftUI
 struct ShotTimings {
     var capture: TimeInterval?
     var recognition: TimeInterval?
+    var recognitionLabel = "本机识别"
+    var translationLabel = "翻译"
     var translation: TimeInterval?
+    var response: TimeInterval?
     var firstContent: TimeInterval?
+    var backupStart: TimeInterval?
+    var backupTitle = ""
+    var backupReason: String?
     var layout: TimeInterval?
 
     var rows: [String] {
         let steps = [
-            ("截屏", capture), ("文字识别", recognition), ("翻译总耗时", translation),
-            ("其中等待首次响应", firstContent), ("排版", layout),
+            ("截屏", capture), (recognitionLabel, recognition), (translationLabel, translation),
+            ("收到服务器响应", response), ("收到首段译文", firstContent), ("启用" + backupTitle, backupStart),
+            ("排版", layout),
         ]
-        return steps.compactMap { label, duration in
+        var rows = steps.compactMap { label, duration -> String? in
             guard let seconds = duration else { return nil }
             let time =
                 seconds < 1
                 ? "\(max(1, Int((seconds * 1000).rounded()))) 毫秒" : String(format: "%.2f 秒", seconds)
             return "\(label)    \(time)"
         }
+        if let backupReason { rows.append("首次切换原因    " + backupReason) }
+        return rows
     }
 }
 
@@ -44,6 +53,7 @@ final class Shot: ObservableObject {
     private var previewTask: Task<Void, Never>?
     private var draftBlocks = [Block]()
     private var nextPreview = 0.0
+    private var backupRequests = 0
 
     var displayedImage: CGImage {
         if original || peeking { return image }
@@ -54,7 +64,35 @@ final class Shot: ObservableObject {
     @Published var progress = ""
     @Published var failure = ""
     @Published var feedback = ""
-    @Published var target: Target
+    // A typed draft may be translating *into* English while the reader is
+    // looking at an English paper. Overrides belong to this image alone.
+    @Published var target: Target = .auto
+    @Published private(set) var untranslated = [Int]()
+    private struct Attempt {
+        let items: [Block]
+        let language: Target
+        let repair: Bool
+        let cloud: Bool
+        let provider: Provider
+        let wholeResponse: Bool
+        let started: TimeInterval
+    }
+    @Published private var pending: Attempt?
+    private var interrupted: Attempt?
+    @Published private(set) var useWholeRetry = false
+    @Published private(set) var stoppedByUser = false
+    var canStop: Bool { pending != nil }
+    var canUseApple: Bool {
+        guard let attempt = pending ?? interrupted else { return false }
+        return !closed && attempt.provider != .apple && !textOnly
+    }
+    var translationStart: TimeInterval? { pending?.started }
+    var retryLabel: String {
+        useWholeRetry && Desk.shared.preferences.provider == .deepseek ? "完整重试" : "重试"
+    }
+    private var failedCloudOCR = false
+    private var failedLocalOCR = false
+    var offersRepair: Bool { !active && failure.isEmpty && !untranslated.isEmpty }
     @Published var cloud = false
     private var lastSuccess: Target?
     var hasResult: Bool { rendering != nil }
@@ -65,7 +103,6 @@ final class Shot: ObservableObject {
     init(image: CGImage, at rect: CGRect?, restore: Bool) {
         self.image = image
         self.restore = restore
-        target = Desk.shared.target
         let monitor =
             NSScreen.screens.first(where: {
                 $0.frame.contains(rect.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation)
@@ -141,8 +178,9 @@ final class Shot: ObservableObject {
     func positionBar() {
         let f = panel.frame
         let area = screen.visibleFrame.insetBy(dx: 5, dy: 5)
-        let w = min(failure.isEmpty ? (textOnly ? 352 : 424) : 490, area.width)
-        let h: CGFloat = failure.isEmpty ? 52 : 96
+        let notice = !failure.isEmpty || offersRepair
+        let w = min(notice ? 490 : (textOnly ? 352 : (active ? 462 : 424)), area.width)
+        let h: CGFloat = notice ? 96 : 52
         let x = max(area.minX, min(area.maxX - w, f.minX))
         let y: CGFloat
         if f.maxY + h + 8 <= area.maxY {
@@ -164,11 +202,33 @@ final class Shot: ObservableObject {
     }
 
     private func receive(_ event: ScreenshotUpdate, since start: TimeInterval) {
-        guard !closed, !Task.isCancelled else { return }
+        guard !closed, pending != nil, !Task.isCancelled else { return }
         let now = ProcessInfo.processInfo.systemUptime
         switch event {
+        case .response:
+            if timings.response == nil {
+                timings.response = now - start
+                if backupRequests == 0 { progress = "等待首段译文…" }
+            }
+        case .keepAlive:
+            if timings.firstContent == nil && backupRequests == 0 { progress = "DeepSeek 处理中…" }
         case .firstContent:
-            if timings.firstContent == nil { timings.firstContent = now - start }
+            if timings.firstContent == nil {
+                timings.firstContent = now - start
+                if backupRequests == 0 { progress = "接收译文中…" }
+            }
+        case .backupStarted(let service, let reason):
+            backupRequests += 1
+            if timings.backupStart == nil {
+                timings.backupStart = now - start
+                timings.backupReason = reason
+                timings.backupTitle = service.title
+                timings.translationLabel = "翻译（含" + service.title + "）"
+            }
+            progress = "已切换至" + service.title + "…"
+        case .backupFinished:
+            backupRequests -= 1
+            if backupRequests == 0 { progress = "接收译文中…" }
         case .preview(let values):
             guard !draftBlocks.isEmpty else { return }
             for (key, value) in values {
@@ -189,20 +249,95 @@ final class Shot: ObservableObject {
         }
     }
 
-    func process(recognize: Bool = false, upload: Bool = false) {
+    func dismissRepair() {
+        untranslated.removeAll()
+        positionBar()
+    }
+
+    func stopTranslation() {
+        guard !closed, let attempt = pending, canStop else { return }
+        worker?.cancel()
+        pending = nil
+        clearPreview()
+        timings.translation = ProcessInfo.processInfo.systemUptime - attempt.started
+        interrupted = attempt
+        useWholeRetry = attempt.provider == .deepseek && !attempt.wholeResponse
+        if let old = lastSuccess { target = old }
+        progress = ""
+        stoppedByUser = true
+        failure = "已停止翻译，原文已保留。"
+        redraw()
+        positionBar()
+    }
+
+    func useAppleOnce() {
+        guard canUseApple else { return }
+        if active { stopTranslation() }
+        guard let interrupted, interrupted.provider != .apple else { return }
+        target = interrupted.language
+        process(repair: interrupted.repair, retryPrevious: true, appleOnce: true)
+    }
+
+    func retry() {
+        guard !closed, !active else { return }
+        if failedCloudOCR {
+            confirmCloud()
+        } else if let interrupted {
+            target = interrupted.language
+            process(
+                repair: interrupted.repair, retryPrevious: true, appleOnce: interrupted.provider == .apple)
+        } else {
+            process(recognize: blocks.isEmpty || failedLocalOCR, retryAccurate: true)
+        }
+    }
+
+    func process(
+        recognize: Bool = false, upload: Bool = false, repair: Bool = false, retryAccurate: Bool = false,
+        retryPrevious: Bool = false, appleOnce: Bool = false
+    ) {
+        if repair && (active || !hasResult || untranslated.isEmpty || upload || recognize) { return }
+        let retryIndices = repair ? untranslated : []
         worker?.cancel()
         clearPreview()
+        backupRequests = 0
         timings = ShotTimings(capture: recognize && blocks.isEmpty ? timings.capture : nil)
         failure = ""
         feedback = ""
+        let previous = retryPrevious ? interrupted : nil
+        // The local alternative is explicit and scoped to this attempt. Never
+        // copy cloud credentials or change the user's default provider.
+        let client = Desk.shared.client(
+            for: local, with: appleOnce ? Preferences(provider: .apple) : nil, screenshot: true)
+        let whole =
+            client.preferences.wholeDeepSeek
+            || (client.provider == .deepseek && retryPrevious
+                && (useWholeRetry || previous?.wholeResponse == true))
+        pending = nil
+        interrupted = nil
+        useWholeRetry = false
+        stoppedByUser = false
+        failedCloudOCR = false
+        failedLocalOCR = false
+        let name = client.provider == .apple ? "Apple" : client.provider.title
+        timings.recognitionLabel = upload ? "云端识别" : "本机识别"
+        timings.translationLabel = name + (repair ? " 补译" : " 翻译")
+        let translating: String
+        if whole {
+            translating = "等待完整译文…"
+        } else if client.provider == .deepseek {
+            translating = "等待 DeepSeek 响应…"
+        } else {
+            translating = timings.translationLabel + "中…"
+        }
+        progress = upload || recognize ? timings.recognitionLabel + "中…" : translating
         positionBar()
-        let client = Desk.shared.client(for: local)
         let extractOnly = textOnly
         let destination = target
         worker = Task { [self] in
             var startedStep = ProcessInfo.processInfo.systemUptime
             defer {
                 if !Task.isCancelled {
+                    self.pending = nil
                     self.clearPreview()
                     self.progress = ""
                     self.redraw()
@@ -211,26 +346,26 @@ final class Shot: ObservableObject {
             }
             do {
                 try Task.checkCancellation()
-                var items = self.blocks
+                var items = previous?.items ?? self.blocks
                 if upload {
-                    self.progress = "云端识别中…"
                     guard let png = self.image.png else { throw Issue("图片无法编码。") }
                     items = try await client.cloudOCR(png, size: self.image.pixelSize)
                 } else if recognize {
-                    self.progress = "识别中…"
-                    items = try await Recognition.local(self.image)
+                    items = try await Recognition.local(self.image, retryAccurate: retryAccurate)
                 }
                 try Task.checkCancellation()
                 if recognize || upload {
                     self.timings.recognition = ProcessInfo.processInfo.systemUptime - startedStep
+                    if items.first?.quick == true { self.timings.recognitionLabel = "本机识别（快速）" }
                 }
                 guard !items.isEmpty else { throw Issue("请重新框选文字区域。") }
                 if self.rendering == nil {
+                    if upload || recognize { self.cloud = upload }
                     self.blocks = items
                     self.redraw()
                 }
                 guard !extractOnly, client.preferences.ready else { return }
-                self.progress = "翻译中…"
+                self.progress = translating
                 // Preserve an earlier verified translation during a retry. Avoid a
                 // second full-size bitmap for unusually large images.
                 if self.rendering == nil && self.image.width * self.image.height <= 8_000_000 {
@@ -238,33 +373,60 @@ final class Shot: ObservableObject {
                 }
                 let sent = ProcessInfo.processInfo.systemUptime
                 startedStep = sent
-                let translated = try await client.translateBlocks(items, to: destination) {
-                    [weak self] event in
+                let sourceIsCloud = previous?.cloud ?? ((upload || recognize) ? upload : self.cloud)
+                self.pending = Attempt(
+                    items: items, language: destination, repair: repair, cloud: sourceIsCloud,
+                    provider: client.provider, wholeResponse: whole, started: sent)
+                // Only send suspect regions on an explicit repair. Keep all other
+                // translations and the last complete image intact until success.
+                let selected = repair ? retryIndices.map { items[$0] } : items
+                let language: Target = repair && destination == .auto ? .zh : destination
+                let values = try await client.translateBlocks(
+                    selected, to: language, repairingEnglish: repair, wholeResponse: whole
+                ) { [weak self] event in
                     self?.receive(event, since: sent)
                 }
                 try Task.checkCancellation()
+                self.pending = nil
+                var translated = values
+                if repair {
+                    translated = items
+                    for (index, block) in zip(retryIndices, values) { translated[index] = block }
+                }
                 let received = ProcessInfo.processInfo.systemUptime
                 self.timings.translation = received - sent
+                self.progress = "排版中…"
                 self.previewTask?.cancel()
                 let result = await Typeset.compose(self.image, translated)
                 try Task.checkCancellation()
                 self.timings.layout = ProcessInfo.processInfo.systemUptime - received
                 self.popover?.close()
                 self.blocks = translated
+                self.untranslated = destination.untranslatedEnglish(in: translated)
                 self.rendering = result
                 self.original = false
                 self.lastSuccess = destination
-                if upload || recognize { self.cloud = upload }
+                self.cloud = sourceIsCloud
             } catch {
                 if !Task.isCancelled {
                     let elapsed = ProcessInfo.processInfo.systemUptime - startedStep
-                    if self.timings.recognition == nil && (recognize || upload) {
+                    let recognizing = self.timings.recognition == nil && (recognize || upload)
+                    if recognizing {
                         self.timings.recognition = elapsed
-                    } else if !self.blocks.isEmpty && !extractOnly && client.preferences.ready {
+                        self.failedCloudOCR = upload
+                        self.failedLocalOCR = recognize && !upload
+                        self.failure = self.timings.recognitionLabel + "失败。" + error.localizedDescription
+                    } else {
                         self.timings.translation = elapsed
+                        self.interrupted = self.pending
+                        self.useWholeRetry =
+                            client.provider == .deepseek && !whole
+                            && (error as? Issue)?.retryWithoutStreaming == true
+                        let prefix =
+                            self.timings.backupStart == nil ? self.timings.translationLabel + "失败。" : ""
+                        self.failure = prefix + error.localizedDescription
                     }
                     if let old = self.lastSuccess { self.target = old }
-                    self.failure = error.localizedDescription
                 }
             }
         }
@@ -372,6 +534,8 @@ final class Shot: ObservableObject {
         guard !closed else { return }
         closed = true
         worker?.cancel()
+        pending = nil
+        interrupted = nil
         clearPreview()
         tipTask?.cancel()
         popover?.close()

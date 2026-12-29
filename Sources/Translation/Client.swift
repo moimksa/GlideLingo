@@ -1,7 +1,7 @@
 import AppKit
 
 /// Never forward a secret or a document to a server selected by a redirect.
-final class DirectOnly: NSObject, URLSessionTaskDelegate {
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
@@ -12,25 +12,32 @@ final class DirectOnly: NSObject, URLSessionTaskDelegate {
 
 struct TranslationClient {
     let preferences: Preferences
-    let session: URLSession
+    private let connection: TranslationConnection
+    var session: URLSession { connection.session }
     let local: AppleTranslator
     var provider: Provider { preferences.provider }
     var key: String { preferences.selected.key }
     @MainActor init(
-        _ preferences: Preferences, local: AppleTranslator, session: URLSession = TranslationClient.transport
+        _ preferences: Preferences, local: AppleTranslator, session: URLSession? = nil,
+        screenshot: Bool = false
     ) {
         self.preferences = preferences
         self.local = local
-        self.session = session
+        if let session {
+            connection = TranslationConnection(injected: session)
+        } else if preferences.directConnection || screenshot {
+            // A screenshot and its batches share one connection pool. Later
+            // screenshots and manual retries pick up the current proxy settings.
+            connection = TranslationConnection(direct: preferences.directConnection)
+        } else {
+            connection = .shared
+        }
     }
-    static let transport: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.timeoutIntervalForResource = 210
-        return URLSession(configuration: config, delegate: DirectOnly(), delegateQueue: nil)
-    }()
+    @MainActor func screenshotBackup() -> TranslationClient? {
+        guard let config = try? preferences.backupConfiguration() else { return nil }
+        return TranslationClient(config, local: local, session: connection.injectedSession, screenshot: true)
+    }
+
     private func makeRequest(_ destination: URL, type: String, body: Data, ocr: Bool) throws -> URLRequest {
         try Task.checkCancellation()
         try preferences.validate()
@@ -50,8 +57,7 @@ struct TranslationClient {
         let result: (Data, URLResponse)
         do { result = try await session.data(for: request) } catch {
             try Task.checkCancellation()
-            if provider == .ollama { throw Issue("无法连接本机 Ollama，请检查服务和模型。") }
-            throw Issue("无法连接 \(provider.title)，请检查网络和接口地址。")
+            throw connectionIssue(error)
         }
         try checkStatus(result.1)
         return result.0
@@ -64,10 +70,12 @@ struct TranslationClient {
         case 300..<400: throw Issue("接口要求重定向，请直接填写最终服务地址。")
         case 401, 403: throw Issue("密钥无效或没有访问权限，请检查 API Key。")
         case 402: throw Issue("当前服务余额不足。")
+        case 407: throw Issue("代理要求身份验证，请检查代理设置。")
         case 404: throw Issue("未找到模型或接口，请检查模型 ID 和地址。")
+        case 408: throw Issue("等待服务响应超时。", transient: true)
         case 413: throw Issue("内容过大，请缩小选区或分段翻译。")
-        case 429: throw Issue("请求过于频繁或额度不足，请稍后重试。")
-        case 500...599: throw Issue("\(provider.title) 暂时不可用。")
+        case 429: throw Issue("请求过于频繁或额度不足，请稍后重试。", transient: true)
+        case 500...599: throw Issue("\(provider.title) 暂时不可用。", transient: true)
         default: throw Issue("请求失败，请检查模型和接口设置。")
         }
     }
@@ -84,7 +92,10 @@ struct TranslationClient {
             payload["thinking"] = ["type": "disabled"]
             payload["max_tokens"] = 16384
         }
-        if json && [.deepseek, .openai, .gemini, .ollama].contains(provider) {
+        let qwenFlash =
+            provider == .qwen && [Provider.qwen.defaultModel, "qwen-flash"].contains(preferences.model)
+        if qwenFlash { payload["enable_thinking"] = false }
+        if json && (qwenFlash || [.deepseek, .openai, .gemini, .ollama].contains(provider)) {
             payload["response_format"] = ["type": "json_object"]
         }
         let url = try preferences.destination()

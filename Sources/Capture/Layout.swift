@@ -8,7 +8,7 @@ extension CGImage {
     var png: Data? { NSBitmapImageRep(cgImage: self).representation(using: .png, properties: [:]) }
 }
 
-struct Block {
+struct Block: Codable {
     var text: String
     var box: CGRect
     var lines: [CGRect]
@@ -19,9 +19,8 @@ struct Block {
 }
 
 enum Recognition {
-    private static let warm = DispatchSemaphore(value: 0)
-    private static let queue = DispatchQueue(
-        label: "io.github.moimksa.glidelingo.highaccuracy", qos: .userInitiated)
+    private static let engine = LocalRecognizer()
+
     static func preheat() {
         let warmup = Typeset.bitmap(size: CGSize(width: 360, height: 84)) {
             NSColor.white.setFill()
@@ -30,57 +29,13 @@ enum Recognition {
                 at: NSPoint(x: 12, y: 14),
                 withAttributes: [.font: NSFont.systemFont(ofSize: 34), .foregroundColor: NSColor.black])
         }
-        prepare(warmup)
+        engine.probe(warmup)
     }
-    static func prepare(_ sample: CGImage) {
-        queue.async {
-            _ = try? runVision(sample)
-            warm.signal()
-        }
+
+    static func local(_ image: CGImage, retryAccurate: Bool = false) async throws -> [Block] {
+        try await engine.read(image, retryAccurate: retryAccurate)
     }
-    static var ready: Bool {
-        if warm.wait(timeout: .now()) == .success {
-            warm.signal()
-            return true
-        }
-        return false
-    }
-    private final class Decision: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<[Block], Error>?
-        init(_ c: CheckedContinuation<[Block], Error>) { continuation = c }
-        func finish(_ result: Result<[Block], Error>) {
-            lock.lock()
-            let value = continuation
-            continuation = nil
-            lock.unlock()
-            value?.resume(with: result)
-        }
-        func isPending() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return continuation != nil
-        }
-    }
-    static func local(_ image: CGImage) async throws -> [Block] {
-        try await withCheckedThrowingContinuation { continuation in
-            let ticket = Decision(continuation)
-            let pool = DispatchQueue.global(qos: .userInitiated)
-            queue.async {
-                if ticket.isPending() { ticket.finish(Result { try runVision(image) }) }
-            }
-            pool.asyncAfter(deadline: .now() + (ready ? 2.0 : 0.8)) {
-                if ticket.isPending() {
-                    if let fast = try? runVision(image, quick: true), !fast.isEmpty {
-                        ticket.finish(.success(fast))
-                    }
-                }
-            }
-            pool.asyncAfter(deadline: .now() + 15) {
-                ticket.finish(.failure(Issue("多语种识别尚未就绪，请稍后重试。")))
-            }
-        }
-    }
+
     static func runVision(_ image: CGImage, quick: Bool = false) throws -> [Block] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = quick ? .fast : .accurate
@@ -108,7 +63,10 @@ enum Recognition {
                 ? rect.insetBy(dx: -1.0, dy: -rect.height * 0.065).intersection(image.logicalBounds) : rect
             return Block(text: candidate.string.cleaned, box: box, lines: [box], height: box.height)
         }
-        guard !items.isEmpty else { throw Issue("没识别到文字，请放大原文后重截。") }
+        guard !items.isEmpty else {
+            if quick { throw Issue("快速模式主要支持英文，未找到文字。可选择「本机重识别」重试多语种识别。") }
+            throw Issue("没识别到文字，请放大原文后重截。")
+        }
         guard items.count <= 650 else { throw Issue("文字区域过多，请分区截图。") }
         var result = group(items)
         if quick {

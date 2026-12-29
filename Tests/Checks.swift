@@ -14,11 +14,32 @@ final class TransportFixture: URLProtocol {
     var completion: DispatchWorkItem?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() { completion?.cancel() }
+    var heartbeat: DispatchSourceTimer?
+    override func stopLoading() {
+        completion?.cancel()
+        heartbeat?.cancel()
+    }
     override func startLoading() {
         Self.lock.withLock { Self.total += 1 }
         let response: Any
         let mode = request.value(forHTTPHeaderField: "Authorization")
+        if mode == "Bearer no-header" { return }
+        if let status = [
+            "Bearer proxy-auth": 407, "Bearer busy": 503, "Bearer limited": 429,
+            "Bearer backup-failed": 503, "Bearer payment": 402,
+        ][mode ?? ""] {
+            let reply = HTTPURLResponse(
+                url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        if mode == "Bearer offline" || mode == "Bearer timeout" {
+            precondition(!request.url!.path.contains("ocr"))
+            let code: URLError.Code = mode == "Bearer offline" ? .notConnectedToInternet : .timedOut
+            client?.urlProtocol(self, didFailWithError: URLError(code))
+            return
+        }
         let status = mode == "Bearer deny" ? 401 : 200
         var body = request.httpBody ?? Data()
         if let stream = request.httpBodyStream {
@@ -49,6 +70,15 @@ final class TransportFixture: URLProtocol {
             if host == "api.deepseek.com" {
                 precondition(payload["model"] as? String == "deepseek-flash")
                 precondition((payload["thinking"] as? [String: String])?["type"] == "disabled")
+            } else if mode == "Bearer mock-backup" {
+                precondition(
+                    request.url!.absoluteString
+                        == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+                precondition(payload["model"] as? String == "qwen3.7-flash")
+                precondition(
+                    payload["stream"] as? Bool == false && payload["enable_thinking"] as? Bool == false)
+                precondition((payload["response_format"] as? [String: String])?["type"] == "json_object")
+                precondition(payload["thinking"] == nil && payload["max_tokens"] == nil)
             } else {
                 precondition(payload["thinking"] == nil)
                 guard
@@ -64,14 +94,46 @@ final class TransportFixture: URLProtocol {
                 }
             }
             let user = (payload["messages"] as! [[String: String]])[1]["content"]!
+            if host == "dashscope.aliyuncs.com" && mode == "Bearer test-qwen" {
+                precondition(payload["model"] as? String == "qwen3.7-flash")
+                precondition(payload["enable_thinking"] as? Bool == false)
+                precondition(
+                    (payload["response_format"] as? [String: String])?["type"]
+                        == (user.hasPrefix("{") ? "json_object" : nil))
+            }
             if payload["stream"] as? Bool == true {
                 precondition(host == "api.deepseek.com" && user.hasPrefix("{"))
                 precondition((payload["response_format"] as? [String: String])?["type"] == "json_object")
-                streamFixture(user, mode: mode, status: status)
+                let prompt = (payload["messages"] as! [[String: String]])[0]["content"]!
+                streamFixture(user, mode: mode, status: status, prompt: prompt)
                 return
             }
-            let reply =
-                !user.hasPrefix("{") ? "你好" : (mode == "Bearer malformed" ? "{}" : #"{"1":"光","0":"太阳"}"#)
+            let reply: String
+            if mode == "Bearer mock-backup" {
+                let input = try! JSONDecoder().decode([String: String].self, from: Data(user.utf8))
+                let prompt = (payload["messages"] as! [[String: String]])[0]["content"]!
+                precondition(prompt.contains("简体中文") && !prompt.contains("never-send"))
+                precondition(prompt.contains("Sun → 太阳") == (input["0"] != "Hello"))
+                precondition(
+                    input == ["0": "Sun", "1": "Light"] || input == ["36": "Sun"] || input == ["0": "Hello"])
+                let values = input.mapValues { "备用" + $0 }
+                reply = String(decoding: try! JSONEncoder().encode(values), as: UTF8.self)
+            } else if mode == "Bearer repair" || mode == "Bearer whole" || mode == "Bearer english-page" {
+                precondition(payload["stream"] as? Bool == false)
+                let input = try! JSONDecoder().decode([String: String].self, from: Data(user.utf8))
+                let prompt = (payload["messages"] as! [[String: String]])[0]["content"]!
+                if mode == "Bearer repair" {
+                    precondition(
+                        input == ["0": Sample.input] && prompt.contains("补译") && prompt.contains("简体中文"))
+                } else if mode == "Bearer english-page" {
+                    precondition(input.values.contains { $0.lowercased().contains("moon") })
+                }
+                let values = input.mapValues { _ in mode == "Bearer repair" ? Sample.chinese : "完整的译文" }
+                reply = String(decoding: try! JSONEncoder().encode(values), as: UTF8.self)
+            } else {
+                reply =
+                    !user.hasPrefix("{") ? "你好" : (mode == "Bearer malformed" ? "{}" : #"{"1":"光","0":"太阳"}"#)
+            }
             response = ["choices": [["message": ["content": reply], "finish_reason": "stop"]]]
         }
         client?.urlProtocol(
@@ -138,7 +200,10 @@ private final class Wallpaper: NSView {
         config.showsCursor = false
         config.width = Int(rect.width * screen.backingScaleFactor)
         config.height = Int(rect.height * screen.backingScaleFactor)
-        let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let img = try await Capture.waitForImage { completion in
+            SCScreenshotManager.captureImage(
+                contentFilter: filter, configuration: config, completionHandler: completion)
+        }
         precondition(img.width >= Int(rect.width) && img.height >= Int(rect.height))
         try img.png!.write(to: URL(fileURLWithPath: name + ".png"))
         if [
@@ -186,7 +251,7 @@ private final class Wallpaper: NSView {
             precondition(removedValue == "")
             try FileManager.default.removeItem(at: folder)
             print("PASS plain file create, permissions, update and remove")
-            Recognition.prepare(Sample.original)
+            Recognition.preheat()
             try await testServices(d)
             let api = d.client(for: d.local, with: .fixture("fixture"))
             let res = try await api.translate("Hi", to: .zh)
@@ -208,6 +273,14 @@ private final class Wallpaper: NSView {
             print("PASS text, OCR, coordinate scaling, shuffled keys, missing keys and 401")
             fflush(stdout)
             try await checkScreenshotStream(d, blocks: blocks)
+            try await checkScreenshotBackup(d, blocks: blocks)
+            try await checkScreenshotDirection(d) { shot in
+                try await snapshot(shot.toolbar, "repair", margin: 8)
+            }
+            try await checkRecovery(d)
+            try await checkNetworkRecovery(d) { shot, name in
+                try await snapshot(shot.toolbar, name, margin: 8)
+            }
             let w = d.main!
             try await checkDraftAndShortcuts(d)
             checkAppearance(d)
@@ -268,7 +341,10 @@ private final class Wallpaper: NSView {
                     d.preferences.tone = .academic
                 }
                 if label == "custom" { d.preferences.provider = .custom }
-                if label == "remote" { d.preferences.provider = .deepseek }
+                if label == "remote" {
+                    d.preferences.provider = .deepseek
+                    d.preferences.backupProvider = .qwen
+                }
                 let settings = NSWindow(
                     contentViewController: NSHostingController(rootView: KeySheet(d: d, starting: page)))
                 settings.title = "设置"

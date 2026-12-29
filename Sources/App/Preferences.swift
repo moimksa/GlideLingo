@@ -3,7 +3,13 @@ import Foundation
 
 struct Issue: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let retryWithoutStreaming: Bool
+    let transient: Bool
+    init(_ message: String, retryWithoutStreaming: Bool = false, transient: Bool = false) {
+        self.message = message
+        self.retryWithoutStreaming = retryWithoutStreaming
+        self.transient = transient
+    }
     var errorDescription: String? { message }
 }
 
